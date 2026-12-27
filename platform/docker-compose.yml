@@ -3,9 +3,14 @@
 # Master/Worker/PostgreSQL/Redis on an internal bridge network.
 #
 # Security posture:
-#   * only the master publishes a port (API); worker has NO published ports
+#   * only the master publishes a port (bound to 127.0.0.1 loopback — put a
+#     TLS reverse proxy in front before exposing beyond localhost); worker
+#     has NO published ports
 #   * worker: cap_drop ALL, no-new-privileges, read-only rootfs, non-root,
-#     pids/mem limits, tmpfs scratch space
+#     pids/mem limits, tmpfs scratch space, least-privilege DB role (bb_worker)
+#     provisioned automatically by scripts/init_worker_role.sh
+#   * MCP gateway runs on-demand under profile "mcp" and uses a dedicated
+#     MCP_API_TOKEN structurally denied from human-only triage endpoints
 #   * secrets injected via .env (never baked into images)
 # ============================================================================
 
@@ -25,9 +30,12 @@ services:
       POSTGRES_DB: ${POSTGRES_DB}
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      WORKER_PG_USER: ${WORKER_PG_USER:-bb_worker}
+      WORKER_PG_PASSWORD: ${WORKER_PG_PASSWORD:?set WORKER_PG_PASSWORD in .env}
       POSTGRES_INITDB_ARGS: "--data-checksums"
     volumes:
       - pgdata:/var/lib/postgresql/data
+      - ./scripts/init_worker_role.sh:/docker-entrypoint-initdb.d/10-init-worker-role.sh:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 10s
@@ -80,10 +88,34 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
       MASTER_API_TOKEN: ${MASTER_API_TOKEN}
+      MCP_API_TOKEN: ${MCP_API_TOKEN:-}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       WORKFLOWS_DIR: /app/workflows
+      MODE_TOOLSET: ${MODE_TOOLSET:-general}
+      MODE_VISIBILITY: ${MODE_VISIBILITY:-visible}
+      MODE_RESOURCE: ${MODE_RESOURCE:-medium}
+      MODE_ANALYSIS: ${MODE_ANALYSIS:-human}
+      MODE_CUSTOM_TOOLS: ${MODE_CUSTOM_TOOLS:-}
+      SCAN_DEPTH: ${SCAN_DEPTH:-standard}
+      MODE_VALIDATION: ${MODE_VALIDATION:-safe}
+      VALIDATION_STOP_BEFORE: ${VALIDATION_STOP_BEFORE:-false}
+      MODE_SELECT: ${MODE_SELECT:-all}
+      MODE_SELECT_CATEGORY: ${MODE_SELECT_CATEGORY:-}
     ports:
-      - "${MASTER_PORT:-8080}:8080"
+      # Loopback-only by default; front with a TLS reverse proxy for remote access.
+      - "127.0.0.1:${MASTER_PORT:-8080}:8080"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python3",
+          "-c",
+          "import urllib.request, json, sys; d=json.loads(urllib.request.urlopen('http://127.0.0.1:8080/readyz', timeout=3).read()); sys.exit(0 if d.get('status')=='ok' else 1)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -106,12 +138,14 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      master:
+        condition: service_healthy
     environment:
       POSTGRES_HOST: postgres
       POSTGRES_PORT: "5432"
       POSTGRES_DB: ${POSTGRES_DB}
-      POSTGRES_USER: ${POSTGRES_USER}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_USER: ${WORKER_PG_USER:-bb_worker}
+      POSTGRES_PASSWORD: ${WORKER_PG_PASSWORD:?set WORKER_PG_PASSWORD in .env}
       REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
       WORKER_ID: ${WORKER_ID:-worker-01}
       WORKER_CAPABILITIES: ${WORKER_CAPABILITIES:-builtin.noop}
@@ -121,9 +155,21 @@ services:
       SHODAN_API_KEY: ${SHODAN_API_KEY:-}
       SECURITYTRAILS_API_KEY: ${SECURITYTRAILS_API_KEY:-}
       CHAOS_API_KEY: ${CHAOS_API_KEY:-}
+      CENSYS_API_ID: ${CENSYS_API_ID:-}
+      CENSYS_API_SECRET: ${CENSYS_API_SECRET:-}
       TASK_TIMEOUT_SECS: ${TASK_TIMEOUT_SECS:-600}
       STALE_REQUEUE_SECS: ${STALE_REQUEUE_SECS:-900}
       MAX_OUTPUT_BYTES: ${MAX_OUTPUT_BYTES:-1000000}
+      MODE_SELECT: ${MODE_SELECT:-all}
+      MODE_SELECT_CATEGORY: ${MODE_SELECT_CATEGORY:-}
+      SCAN_DEPTH: ${SCAN_DEPTH:-standard}
+      MODE_TOOLSET: ${MODE_TOOLSET:-general}
+      MODE_VISIBILITY: ${MODE_VISIBILITY:-visible}
+      MODE_RESOURCE: ${MODE_RESOURCE:-medium}
+      MODE_ANALYSIS: ${MODE_ANALYSIS:-human}
+      MODE_CUSTOM_TOOLS: ${MODE_CUSTOM_TOOLS:-}
+      MODE_VALIDATION: ${MODE_VALIDATION:-safe}
+      VALIDATION_STOP_BEFORE: ${VALIDATION_STOP_BEFORE:-false}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
     # NO ports section: workers are unreachable from outside the compose net.
     security_opt:
@@ -141,18 +187,21 @@ services:
     logging: *default-logging
 
   # Stage 5: MCP gateway for AI agents. stdio transport — an agent runs it
-  # attached (`docker compose run --rm mcp`); it is NOT a daemon.
+  # attached (`docker compose --profile mcp run --rm mcp`); it is NOT a daemon.
+  # Receives ONLY MCP_API_TOKEN (never the human triage MASTER_API_TOKEN).
   mcp:
+    profiles: ["mcp"]
     build:
       context: .
       dockerfile: mcp_server/Dockerfile
     image: bb-platform/mcp:stage5
     environment:
       MASTER_URL: http://master:8080
-      MASTER_API_TOKEN: ${MASTER_API_TOKEN}
+      MCP_API_TOKEN: ${MCP_API_TOKEN:?set MCP_API_TOKEN in .env}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
     depends_on:
-      - master
+      master:
+        condition: service_healthy
     security_opt:
       - no-new-privileges:true
     cap_drop:

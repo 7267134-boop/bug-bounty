@@ -18,28 +18,43 @@ import json
 import os
 import sys
 
-from .base import ExecResult, ToolContext, ToolWrapper
+import re
+
+from .base import ExecResult, ToolContext, ToolExecutionError, ToolWrapper, clamp_int
+
+_WPSCAN_ENUM_ALLOWED = frozenset({"vp", "ap", "p", "vt", "at", "t", "tt", "cb", "dbe", "u", "m"})
+_WPSCAN_TOKEN_RE = re.compile(r"^[A-Za-z0-9._-]{1,256}$")
 from .registry import register
 from .recon_enum import _dedupe
 
 _BYPASS403_SCRIPT = r'''
-import json, sys, ssl, urllib.request, urllib.error
+import json, sys, ssl, urllib.parse, urllib.request, urllib.error
 ctx = ssl._create_unverified_context()
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+_opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx), _NoRedirect())
 targets = [l.strip() for l in open(sys.argv[1], encoding="utf-8") if l.strip()]
 
 def fetch(url, headers):
+    if urllib.parse.urlsplit(url).scheme.lower() not in ("http", "https"):
+        return None, b""
     req = urllib.request.Request(url, headers=headers, method="GET")
     try:
-        with urllib.request.urlopen(req, timeout=8, context=ctx) as r:
-            return r.status
+        with _opener.open(req, timeout=8) as r:
+            return r.status, r.read(4096)
     except urllib.error.HTTPError as e:
-        return e.code
+        try:
+            body = e.read(4096)
+        except Exception:
+            body = b""
+        return e.code, body
     except Exception:
-        return None
+        return None, b""
 
 for url in targets:
-    base = fetch(url, {})
-    if base is None or base < 400:
+    base, base_body = fetch(url, {})
+    if base is None or base not in (401, 403):
         continue                      # not blocked -> nothing to bypass
     scheme, _, rest = url.partition("://")
     host = rest.split("/")[0]
@@ -55,8 +70,8 @@ for url in targets:
         ("double-slash",    {}, root + "//" + rest[len(host):].lstrip("/")),
     ]
     for name, headers, target_url in variants:
-        status = fetch(target_url, headers)
-        if status is not None and 200 <= status < 403:
+        status, body = fetch(target_url, headers)
+        if status is not None and 200 <= status < 300 and body != base_body:
             print(json.dumps({"url": url, "technique": name,
                               "status": status,
                               "tested_url": target_url}))
@@ -98,9 +113,9 @@ class Bypass403Tool(ToolWrapper):
             url = str(rec.get("url", ""))
             technique = str(rec.get("technique", ""))
             status = rec.get("status")
-            # Defense-in-depth: only genuine bypass statuses (2xx/3xx) count,
-            # even if a malformed upstream ever fed us other codes.
-            if not isinstance(status, int) or not (200 <= status < 403):
+            # Defense-in-depth: only genuine 2xx bypass statuses count
+            # (never 3xx login redirects or 400/401/402 error responses).
+            if not isinstance(status, int) or not (200 <= status < 300):
                 continue
             value = f"bypass403:{technique}@{url}"
             if not url or value in seen:
@@ -145,19 +160,37 @@ class WpscanTool(ToolWrapper):
 
     def build_argv_batch(self, ctx: ToolContext) -> list[list[str]]:
         params = self.validate_params(ctx.params)
-        urls = (ctx.inputs.get("wordpress") or [])[:20]
+        max_urls = clamp_int(params, "max_urls", 20, 1, 50)
+        raw_enum = str(params.get("enumerate", "vp,vt")).strip()
+        enum_tokens = [t.strip() for t in raw_enum.split(",") if t.strip()]
+        if not enum_tokens or any(t not in _WPSCAN_ENUM_ALLOWED for t in enum_tokens):
+            raise ToolExecutionError(f"wpscan: illegal enumerate value {raw_enum!r}")
+        enumerate_arg = ",".join(dict.fromkeys(enum_tokens))
+        urls = (ctx.inputs.get("wordpress") or [])[:max_urls]
         argvs: list[list[str]] = []
         token = os.environ.get("WPSCAN_API_TOKEN", "").strip()
+        if token and urls:
+            if not _WPSCAN_TOKEN_RE.match(token):
+                raise ToolExecutionError("wpscan: invalid WPSCAN_API_TOKEN format")
+            # Write token to $HOME/.wpscan/scan.yml (0o600) instead of argv so
+            # the secret never leaks into /proc/<pid>/cmdline or crash logs.
+            cfg_dir = os.path.join(ctx.workdir, ".wpscan")
+            os.makedirs(cfg_dir, mode=0o700, exist_ok=True)
+            os.chmod(cfg_dir, 0o700)
+            cfg_path = os.path.join(cfg_dir, "scan.yml")
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(cfg_path, flags, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write("cli_options:\n  api_token: " + json.dumps(token) + "\n")
+            os.chmod(cfg_path, 0o600)
         for i, url in enumerate(urls):
             outfile = os.path.join(ctx.workdir, f"wpscan_{i}.json")
             argv = [
                 "wpscan", "--url", url,
                 "--random-user-agent",
-                "--enumerate", str(params.get("enumerate", "vp,vt")),
+                "--enumerate", enumerate_arg,
                 "--format", "json", "-o", outfile,
             ]
-            if token:
-                argv += ["--api-token", token]
             argvs.append(argv)
         return argvs
 
@@ -241,7 +274,7 @@ class CorsyTool(ToolWrapper):
         return [
             sys.executable, self.binary,
             "-i", ctx.input_file or "",
-            "-t", str(max(1, int(params.get("threads", 10)))),
+            "-t", str(clamp_int(params, "threads", 10, 1, 20)),
         ]
 
     def parse(self, result: ExecResult, ctx: ToolContext) -> list[dict]:

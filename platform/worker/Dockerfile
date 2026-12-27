@@ -7,11 +7,14 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     DEBIAN_FRONTEND=noninteractive \
     GOBIN=/usr/local/bin
 
-# Base runtime + toolchain. Go tools are version-pinned for reproducibility;
-# bump the pins deliberately and re-test parsers when you do.
+ARG INSTALL_BROWSER_TOOLS=false
+ARG INSTALL_CORSY=false
+
+# Base runtime + toolchain. Every Go tool is explicitly version-pinned for
+# reproducibility; bump pins deliberately and re-test parsers when you do.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         python3 python3-pip ca-certificates curl git golang nmap massdns \
-        wpscan sqlmap arjun trufflehog \
+        amass wpscan sqlmap arjun trufflehog \
     && rm -rf /var/lib/apt/lists/* \
     && go install github.com/projectdiscovery/subfinder/v2/cmd/subfinder@v2.6.7 \
     && go install github.com/projectdiscovery/dnsx/cmd/dnsx@v1.2.2 \
@@ -20,24 +23,24 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && go install github.com/projectdiscovery/katana/cmd/katana@v1.1.0 \
     && go install github.com/projectdiscovery/nuclei/v3/cmd/nuclei@v3.3.9 \
     && go install github.com/projectdiscovery/uncover/cmd/uncover@v1.0.9 \
-    && go install github.com/hahwul/dalfox/v2/cmd/dalfox@v2.9.5 \
+    && go install github.com/hahwul/dalfox/v2/cmd/dalfox@v2.9.3 \
     && go install github.com/ffuf/ffuf/v2/cmd/ffuf@v2.1.0 \
-    && go install github.com/projectdiscovery/dnsx/cmd/dnsx@v1.2.2 \
-    && go install github.com/projectdiscovery/httpx/cmd/httpx@v1.6.9 \
-    && go install github.com/projectdiscovery/naabu/v2/cmd/naabu@v2.3.3 \
-    && go install github.com/projectdiscovery/katana/cmd/katana@v1.1.0 \
-    && go install github.com/projectdiscovery/nuclei/v3/cmd/nuclei@v3.3.9 \
-    && go install github.com/projectdiscovery/uncover/cmd/uncover@v1.0.9 \
-    && go install github.com/hahwul/dalfox/v2/cmd/dalfox@v2.9.5 \
-    && go install github.com/tomnomnom/assetfinder@latest \
-    && go install github.com/tomnomnom/waybackurls@latest \
-    # Visual recon (gowitness) needs Chromium (~500MB). Enable deliberately:
-    # && apt-get install -y --no-install-recommends chromium \
-    # && go install github.com/sensepost/gowitness@v3.0.5 \
-    # CORS scanner (Stage 3): cloned script, executed directly (no shell)
-    # && git clone --depth 1 https://github.com/s0md3v/Corsy /opt/corsy \
-    # && chmod +x /opt/corsy/corsy.py \
-    && chmod -R a+rX /usr/local/go /root/.cache 2>/dev/null || true
+    && go install github.com/tomnomnom/assetfinder@v0.1.1 \
+    && go install github.com/tomnomnom/waybackurls@v0.1.0 \
+    && if [ "$INSTALL_BROWSER_TOOLS" = "true" ]; then \
+           apt-get update && apt-get install -y --no-install-recommends chromium \
+           && rm -rf /var/lib/apt/lists/* \
+           && git clone --depth 1 --branch 3.0.5 https://github.com/sensepost/gowitness /tmp/gowitness \
+           && (cd /tmp/gowitness && go build -o /usr/local/bin/gowitness .) \
+           && rm -rf /tmp/gowitness; \
+       fi \
+    && if [ "$INSTALL_CORSY" = "true" ]; then \
+           git clone --depth 1 --branch 1.0-rc https://github.com/s0md3v/Corsy /opt/corsy \
+           && pip3 install --no-cache-dir --break-system-packages -r /opt/corsy/requirements.txt \
+           && chmod -R a+rX /opt/corsy && chmod +x /opt/corsy/corsy.py; \
+       fi \
+    && rm -rf /root/go/pkg /root/.cache/go-build \
+    && chmod -R a+rX /usr/local/bin
 
 WORKDIR /app
 

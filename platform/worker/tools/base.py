@@ -27,6 +27,20 @@ class ToolExecutionError(RuntimeError):
     """Raised for non-retryable tool-level failures (bad params, parse errors)."""
 
 
+def clamp_int(params: dict[str, Any], key: str, default: int, lo: int, hi: int) -> int:
+    """Parse and clamp an integer tool parameter; rejects booleans and non-integers."""
+    val = params.get(key, default)
+    if val is None:
+        val = default
+    if isinstance(val, bool):
+        raise ToolExecutionError(f"parameter {key!r} must be an integer, got bool")
+    try:
+        parsed = int(val)
+    except (TypeError, ValueError) as exc:
+        raise ToolExecutionError(f"parameter {key!r} must be an integer, got {val!r}") from exc
+    return max(lo, min(hi, parsed))
+
+
 @dataclass(frozen=True)
 class ToolContext:
     """Everything a wrapper may need to build its command line."""
@@ -47,6 +61,9 @@ class ToolContext:
     inputs: dict[str, list[str]] = field(default_factory=dict)
     # Materialized input file inside workdir (set when needs_input_file=True).
     input_file: str | None = None
+    # Runtime scan-depth selection (quick|standard|deep) — lets wrappers
+    # scale their own thoroughness (e.g. ffuf wordlist breadth).
+    scan_depth: str = "standard"
 
 
 @dataclass

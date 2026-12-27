@@ -63,7 +63,7 @@ steps:
   - name: sqli_validation
     tool: sqlmap
     fanout: once
-    depends_on: [param_mining]
+    depends_on: [crawl_urls]
     when:
       has_finding_type: url_param
     params:

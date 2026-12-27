@@ -206,12 +206,30 @@ class McpServer:
         }]})
 
 
+def _load_mcp_token() -> str:
+    """Require a dedicated, non-placeholder MCP_API_TOKEN (never escalate to MASTER_API_TOKEN)."""
+    token = os.environ.get("MCP_API_TOKEN", "").strip()
+    if not token:
+        raise RuntimeError(
+            "MCP_API_TOKEN must be set (dedicated non-human token; Pillar B)"
+        )
+    if "change_me" in token.lower():
+        raise RuntimeError(
+            "Refusing to start MCP server with placeholder MCP_API_TOKEN (contains 'CHANGE_ME')"
+        )
+    return token
+
+
 def main() -> None:  # pragma: no cover - stdio loop
-    import os
+    try:
+        api_token = _load_mcp_token()
+    except RuntimeError as exc:
+        sys.stderr.write(f"error: {exc}\n")
+        sys.exit(2)
 
     client = MasterClient(
         base_url=os.environ.get("MASTER_URL", "http://localhost:8080"),
-        api_token=os.environ.get("MASTER_API_TOKEN", ""),
+        api_token=api_token,
     )
     server = McpServer(client)
     for line in sys.stdin:

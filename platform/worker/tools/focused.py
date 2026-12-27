@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import os
 
-from .base import ExecResult, ToolContext, ToolWrapper
+from .base import ExecResult, ToolContext, ToolWrapper, clamp_int
 from .registry import register
 from .recon_enum import _dedupe, _json_lines
 
@@ -40,7 +40,7 @@ class DalfoxTool(ToolWrapper):
         return [
             "dalfox", "file", ctx.input_file or "",
             "--json", "--no-color", "--silence",
-            "--worker", str(max(1, int(params.get("workers", 10)))),
+            "--worker", str(clamp_int(params, "workers", 10, 1, 30)),
         ]
 
     def parse(self, result: ExecResult, ctx: ToolContext) -> list[dict]:
@@ -107,7 +107,7 @@ class GowitnessTool(ToolWrapper):
             "gowitness", "scan", "file",
             "-f", ctx.input_file or "",
             "--screenshot-path", self._out_dir(ctx),
-            "--timeout", str(int(params.get("timeout_secs", 15))),
+            "--timeout", str(clamp_int(params, "timeout_secs", 15, 5, 60)),
             "--disable-http2",
         ]
 

@@ -17,6 +17,7 @@ COPY common/ /app/common/
 COPY master/ /app/master/
 COPY migrations/ /app/migrations/
 COPY workflows/ /app/workflows/
+COPY docs/tool_docs/ /app/docs/tool_docs/
 
 RUN chown -R root:master /app && chmod -R g+rX /app
 
