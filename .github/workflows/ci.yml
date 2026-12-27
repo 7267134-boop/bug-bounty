@@ -1,0 +1,125 @@
+name: CI Security & Test Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit-and-live-tests:
+    name: Unit & Live Integration Tests (Python 3.11)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: "platform/**/requirements.txt"
+
+      - name: Install runtime & test dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          for req in platform/master/requirements.txt platform/worker/requirements.txt platform/mcp_server/requirements.txt; do
+            if [ -f "$req" ]; then
+              pip install -r "$req"
+            fi
+          done
+          pip install httpx pyyaml cryptography
+
+      - name: Byte-compile all Python modules under platform/
+        run: |
+          python3 -m compileall -q -f platform
+
+      - name: Run Wave 01-03 security & live integration test suites (double-run)
+        working-directory: platform
+        run: |
+          python3 -m unittest \
+            tests/test_wave01_p0_security.py \
+            tests/test_wave02_p1_hardening.py \
+            tests/test_live_vm_integration.py \
+            tests/test_wave03_ci_and_governance.py \
+            tests/test_wave04_observability_readiness.py \
+            -v
+
+  security-static-checks:
+    name: Static Security & Config Hygiene
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install static analyzers
+        run: |
+          python3 -m pip install --upgrade pip
+          pip install ruff bandit pyyaml
+
+      - name: Validate YAML files (workflows & docker-compose)
+        run: |
+          python3 - << 'EOF'
+          import pathlib, sys, yaml
+          paths = list(pathlib.Path(".github").rglob("*.yml")) + \
+                  list(pathlib.Path("platform/workflows").rglob("*.yaml")) + \
+                  [pathlib.Path("platform/docker-compose.yml")]
+          for p in paths:
+              if p.exists():
+                  with p.open("r", encoding="utf-8") as fh:
+                      yaml.safe_load(fh)
+                  print(f"YAML OK: {p}")
+          EOF
+
+      - name: Enforce zero shell=True invariant in platform/
+        run: |
+          python3 - << 'EOF'
+          import ast, pathlib, sys
+          violations = []
+          for p in pathlib.Path("platform").rglob("*.py"):
+              if "tests" in p.parts:
+                  continue
+              tree = ast.parse(p.read_text(encoding="utf-8-sig"), filename=str(p))
+              for node in ast.walk(tree):
+                  if isinstance(node, ast.Call):
+                      for kw in node.keywords:
+                          if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                              violations.append(f"{p}:{node.lineno}")
+          if violations:
+              print("ERROR: shell=True forbidden:", violations, file=sys.stderr)
+              sys.exit(1)
+          print("Zero shell=True invariant verified.")
+          EOF
+
+      - name: Run Bandit high-severity security scan
+        run: |
+          bandit -r platform/common platform/master platform/worker platform/mcp_server platform/scripts \
+            --severity-level high --confidence-level high -q
+
+      - name: Validate Docker Compose syntax with dummy CI secrets
+        working-directory: platform
+        env:
+          POSTGRES_PASSWORD: ci-dummy-pg-password-not-for-prod
+          REDIS_PASSWORD: ci-dummy-redis-password-not-for-prod
+          MASTER_API_TOKEN: ci-dummy-master-token-not-for-prod
+          MCP_API_TOKEN: ci-dummy-mcp-token-not-for-prod
+          WORKER_DB_PASSWORD: ci-dummy-worker-db-pass-not-for-prod
+        run: |
+          docker compose -f docker-compose.yml config --quiet
+          echo "docker-compose.yml syntax OK"
