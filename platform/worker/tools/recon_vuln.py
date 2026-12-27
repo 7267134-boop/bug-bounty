@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import json
+import re
 
 from common.constants import SEVERITIES
 
-from .base import ExecResult, ToolContext, ToolWrapper
+from .base import ExecResult, ToolContext, ToolExecutionError, ToolWrapper, clamp_int
+
+_UNCOVER_PROVIDERS_RE = re.compile(r"^[a-z0-9_-]+(,[a-z0-9_-]+)*$")
 from .registry import register
 from .recon_enum import _dedupe, _json_lines
+from .signals import classify_url, dedupe_signals
 
 _SEV_OK = frozenset(SEVERITIES) | {"unknown"}
 
@@ -64,8 +68,8 @@ class KatanaTool(ToolWrapper):
         return [
             "katana", "-list", ctx.input_file or "", "-json", "-silent",
             "-no-color",
-            "-d", str(int(params.get("depth", 3))),
-            "-c", str(int(params.get("concurrency", 10))),
+            "-d", str(clamp_int(params, "depth", 3, 1, 6)),
+            "-c", str(clamp_int(params, "concurrency", 10, 1, 30)),
             "-rl", str(int(min(ctx.rate_limit_rps * 2, 150))),
         ]
 
@@ -87,6 +91,8 @@ class KatanaTool(ToolWrapper):
                                  "value": endpoint})
             if endpoint.lower().split("?")[0].endswith(".js"):
                 findings.append({"type": "js_url", "value": endpoint})
+            # First-pass weak-point signals for everything the crawler saw.
+            findings.extend(dedupe_signals(classify_url(endpoint)))
         return findings
 
 
@@ -103,7 +109,11 @@ class NucleiTool(ToolWrapper):
 
     def build_argv(self, ctx: ToolContext) -> list[str]:
         params = self.validate_params(ctx.params)
-        severity = str(params.get("severity", "low,medium,high,critical"))
+        raw_sev = str(params.get("severity", "low,medium,high,critical"))
+        tokens = [t.strip().lower() for t in raw_sev.split(",") if t.strip()]
+        if not tokens or any(t not in SEVERITIES for t in tokens):
+            raise ToolExecutionError(f"nuclei: illegal severity {raw_sev!r}")
+        severity = ",".join(dict.fromkeys(tokens))
         return [
             "nuclei", "-l", ctx.input_file or "", "-json", "-silent", "-nc",
             "-severity", severity, "-c", "25",
@@ -157,7 +167,10 @@ class UncoverTool(ToolWrapper):
         params = self.validate_params(ctx.params)
         argv = ["uncover", "-q", ctx.target, "-json", "-silent"]
         if params.get("providers"):
-            argv += ["-e", str(params["providers"])]
+            prov = str(params["providers"]).strip().lower()
+            if not _UNCOVER_PROVIDERS_RE.match(prov):
+                raise ToolExecutionError(f"uncover: illegal providers {prov!r}")
+            argv += ["-e", prov]
         return argv
 
     @staticmethod
@@ -184,7 +197,7 @@ class UncoverTool(ToolWrapper):
             if named_in_scope:
                 findings.append({"type": "subdomain", "subdomain": host,
                                  "source": rec.get("source") or "uncover"})
-            if isinstance(port, int) and (named_in_scope or (bare_ip and not host)):
+            if isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535 and (named_in_scope or (bare_ip and not host)):
                 value_host = host if named_in_scope else ip
                 findings.append({
                     "type": "open_port",

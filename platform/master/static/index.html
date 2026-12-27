@@ -61,6 +61,10 @@
   .ev-allow{color:var(--ok)} .ev-deny{color:var(--bad)} .ev-error{color:var(--bad)}
   .ev-info{color:var(--dim)}
   .muted { color:var(--dim); }
+  .rtl { direction:rtl; text-align:right; }
+  .rdot{width:9px;height:9px;border-radius:50%;display:inline-block;margin-right:6px}
+  .rdot-green{background:var(--ok)} .rdot-orange{background:var(--warn)}
+  .rdot-red{background:var(--bad)}
 </style>
 </head>
 <body>
@@ -73,16 +77,22 @@
       <option value="15000">15s</option>
       <option value="60000">60s</option>
     </select></label>
-  <button class="ghost" id="pauseBtn" onclick="togglePause()">⏸ pause</button>
+  <button class="ghost" id="pauseBtn" type="button">⏸ pause</button>
 </div>
 
 <label style="font-size:12px;color:var(--dim)">API token:
   <input id="tok" type="password" placeholder="X-API-Token"
          style="width:260px;margin:0 6px">
 </label>
-<button onclick="saveTok()">connect</button>
+<button id="connectBtn" type="button">connect</button>
 <div id="err"></div>
 <div id="msg"></div>
+
+<h2>Runtime mode</h2>
+<div class="card" id="mode-strip" style="margin-bottom:8px">
+  <span class="muted">…</span>
+</div>
+<div id="mode-warnings"></div>
 
 <div class="grid">
   <div class="card"><div class="v" id="k-workers">–</div><div class="k">workers alive</div></div>
@@ -105,6 +115,22 @@
     </table>
   </div>
   <div>
+    <h2>Tool readiness <span class="muted">●green ready · ●orange needs key/config · ●red missing</span></h2>
+    <div id="readiness" style="max-height:260px;overflow:auto">
+      <div class="muted">…</div>
+    </div>
+  </div>
+  <div>
+    <h2>מדריך כלים ובחירה <span class="muted">(Hebrew docs · click a tool)</span></h2>
+    <div id="tool-docs" dir="rtl" class="rtl" style="max-height:260px;overflow:auto">
+      <div class="muted">…</div>
+    </div>
+    <details style="margin-top:8px">
+      <summary class="muted" style="cursor:pointer;font-size:12px">env snippet לריצה הבאה (custom)</summary>
+      <pre id="sel-snippet" class="muted" style="font-size:11px;white-space:pre-wrap"></pre>
+    </details>
+  </div>
+  <div>
     <h2>Live activity <span class="muted">(audit tail)</span></h2>
     <div class="evfeed" id="events"><div class="muted">…</div></div>
   </div>
@@ -119,7 +145,7 @@
   <textarea id="targets" placeholder="example.com&#10;api.example.com"></textarea>
   <label class="fld">requested by</label>
   <input id="by" value="dashboard" style="width:240px">
-  <div style="margin-top:10px"><button onclick="launchScan()">▶ submit scan</button></div>
+  <div style="margin-top:10px"><button id="launchBtn" type="button">▶ submit scan</button></div>
 </div>
 
 <h2>Scans</h2>
@@ -136,9 +162,21 @@
   <tbody id="triage"><tr><td colspan="4" style="color:var(--dim)">…</td></tr></tbody>
 </table>
 
-<script>
+<div id="doc-modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.72);z-index:50">
+  <div dir="rtl" class="rtl" style="background:var(--panel);border:1px solid var(--line);border-radius:10px;max-width:760px;margin:56px auto;padding:20px 24px;max-height:82vh;overflow:auto">
+    <button class="ghost" id="closeDocBtn" type="button" style="float:left">✕ סגור</button>
+    <div id="doc-body"></div>
+  </div>
+</div>
+
+<script nonce="__CSP_NONCE__">
 "use strict";
 const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g,
+  (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;",
+           '"': "&quot;", "'": "&#39;"}[c]));
+const safeClass = (s, fallback = "info") =>
+  /^[a-z0-9_-]{1,24}$/i.test(String(s ?? "")) ? String(s) : fallback;
 const SEV_ORDER = ["critical", "high", "medium", "low", "info"];
 const tok = () => sessionStorage.getItem("bb_tok") || "";
 let paused = false, timer = null;
@@ -163,7 +201,6 @@ function armTimer() {
   if (timer) clearInterval(timer);
   timer = setInterval(() => { if (!paused) refresh(); }, Number($("interval").value));
 }
-$("interval").onchange = armTimer;
 
 async function api(path, method = "GET", body) {
   const res = await fetch(path, {
@@ -198,15 +235,17 @@ async function launchScan() {
       targets, requested_by: $("by").value.trim() || "dashboard",
     });
     const denied = (res.decisions || []).filter(d => !d.allowed);
+    const blockedV = res.validation_blocked || [];
     $("msg").textContent =
       `scan ${res.scan_id.slice(0, 8)}… accepted · ${res.tasks_enqueued} task(s)` +
-      (denied.length ? ` · ${denied.length} target(s) OUT OF SCOPE and skipped` : "");
+      (denied.length ? ` · ${denied.length} target(s) OUT OF SCOPE and skipped` : "") +
+      (blockedV.length ? ` · ⏹ validation halted for: ${blockedV.join(", ")}` : "");
   } catch (e) { $("err").textContent = "submit failed: " + e.message; }
 }
 
 async function triage(findingId, decision) {
   try {
-    await api(`/api/v1/findings/${findingId}/triage`, "PATCH",
+    await api(`/api/v1/findings/${encodeURIComponent(findingId)}/triage`, "PATCH",
               { decision, note: "", requested_by: "dashboard" });
     refresh();
   } catch (e) { $("err").textContent = "triage failed: " + e.message; }
@@ -227,29 +266,142 @@ function renderSeverity(histo) {
   if (!histo || !Object.keys(histo).length) {
     $("severity").innerHTML = '<div class="muted">empty backlog ✔</div>'; return;
   }
-  const max = Math.max(...SEV_ORDER.map(s => histo[s] || 0), 1);
-  $("severity").innerHTML = SEV_ORDER.filter(s => histo[s]).map(s =>
-    `<div class="sev-row"><span class="st-${s} sev-label">${s}</span>` +
-    `<div class="sev-bar" style="background:var(--${s === 'critical' ? 'crit' : s});` +
-    `width:${Math.round(100 * histo[s] / max)}%"></div>` +
-    `<span class="sev-n">${histo[s]}</span></div>`).join("");
+  const max = Math.max(...SEV_ORDER.map(s => Number(histo[s]) || 0), 1);
+  $("severity").innerHTML = SEV_ORDER.filter(s => Number(histo[s]) > 0).map(s => {
+    const n = Number(histo[s]) || 0;
+    const width = Math.max(0, Math.min(100, Math.round(100 * n / max)));
+    return `<div class="sev-row"><span class="st-${esc(s)} sev-label">${esc(s)}</span>` +
+      `<div class="sev-bar" style="background:var(--${s === 'critical' ? 'bad' : 'warn'});` +
+      `width:${width}%"></div>` +
+      `<span class="sev-n">${esc(n)}</span></div>`;
+  }).join("");
 }
 
 function renderWorkers(workers) {
   $("workers").innerHTML = (workers || []).map(w =>
-    `<tr><td>${w.worker_id}</td><td class="muted"` +
+    `<tr><td>${esc(w.worker_id)}</td><td class="muted"` +
     ` style="max-width:280px;overflow:hidden;text-overflow:ellipsis">` +
-    `${(w.capabilities || []).join(", ")}</td>` +
-    `<td>${relTime(w.last_seen)}</td></tr>`).join("") ||
+    `${esc((w.capabilities || []).join(", "))}</td>` +
+    `<td>${esc(relTime(w.last_seen))}</td></tr>`).join("") ||
     `<tr><td colspan="3" style="color:var(--dim)">no live workers</td></tr>`;
 }
 
 function renderEvents(events) {
-  $("events").innerHTML = (events || []).map(e =>
-    `<div><span class="ev-${e.decision}">${e.action}</span>` +
-    ` <span class="muted">${String(e.subject || "").slice(0, 8)}</span>` +
-    ` <span class="muted">· ${e.actor} · ${relTime(e.ts)}</span></div>`).join("") ||
-    `<div class="muted">no events yet</div>`;
+  $("events").innerHTML = (events || []).map(e => {
+    const dec = /^(allow|deny|info|error)$/.test(String(e.decision || ""))
+      ? e.decision : "info";
+    return `<div><span class="ev-${dec}">${esc(e.action)}</span>` +
+      ` <span class="muted">${esc(String(e.subject || "").slice(0, 8))}</span>` +
+      ` <span class="muted">· ${esc(e.actor)} · ${esc(relTime(e.ts))}</span></div>`;
+  }).join("") || `<div class="muted">no events yet</div>`;
+}
+
+function renderMode(mode) {
+  if (!mode) return;
+  const chip = (label, val, warn) =>
+    `<span class="card" style="display:inline-block;padding:4px 10px;margin:2px 6px 2px 0;` +
+    `${warn ? 'border-color:var(--warn)' : ''}">` +
+    `<span class="k">${esc(label)}</span> <b>${esc(val)}</b></span>`;
+  $("mode-strip").innerHTML =
+    chip("toolset", mode.toolset_mode, mode.toolset_mode === "general") +
+    chip("visibility", mode.visibility_mode, mode.visibility_mode === "quiet") +
+    chip("resource", mode.resource_mode, mode.resource_mode === "high") +
+    chip("depth", mode.scan_depth, mode.scan_depth !== "standard") +
+    chip("validation", String(mode.validation_mode || "") +
+         (mode.stop_before_validation ? " ⏹stop" : ""),
+         mode.validation_mode === "deeper" || mode.stop_before_validation) +
+    chip("analysis", mode.analysis_mode, false) +
+    chip("concurrency", mode.concurrency, mode.resource_mode === "high") +
+    chip("rate", String(mode.rate_rps ?? "") + " rps", false) +
+    `<span class="muted" style="font-size:11px">${esc((mode.capabilities || []).length)} tool(s)</span>`;
+  $("mode-warnings").innerHTML = (mode.warnings || []).map(w =>
+    `<div style="color:var(--warn);font-size:12px;margin:3px 0">⚠ ${esc(w)}</div>`).join("");
+}
+
+function renderReadiness(data) {
+  const box = $("readiness");
+  const workers = data.workers || [];
+  if (!workers.length) { box.innerHTML = '<div class="muted">no worker heartbeats yet</div>'; return; }
+  const dot = (s) => `<span class="rdot rdot-${safeClass(s, 'red')}"></span>`;
+  let out = "";
+  for (const w of workers) {
+    out += `<div style="margin:6px 0 2px"><b>${esc(w.worker_id)}</b> ` +
+           `<span class="muted" style="font-size:11px">${esc(w.last_seen)}</span></div>`;
+    for (const t of w.tools || []) {
+      out += `<div style="font-size:12.5px;padding:2px 0">${dot(t.status)} ` +
+             `${esc(t.tool)} — <span class="muted">${esc(t.reason)}</span>`;
+      for (const fix of t.fixes || []) {
+        out += `<div class="muted" style="padding-left:22px;font-size:11.5px">→ ${esc(fix)}</div>`;
+      }
+      out += `</div>`;
+    }
+  }
+  box.innerHTML = out;
+}
+
+const selKey = "bb_custom_tools";
+function getSel() {
+  try { return new Set(JSON.parse(localStorage.getItem(selKey) || "[]")); }
+  catch (_) { return new Set(); }
+}
+function setSel(s) {
+  localStorage.setItem(selKey, JSON.stringify([...s].sort()));
+  updateSnippet();
+}
+async function loadToolDocs() {
+  if ($("tool-docs").dataset.loaded) return;
+  try {
+    const d = await api("/api/v1/docs/tools");
+    let out = "";
+    for (const t of d.tools || []) {
+      const rating = Math.max(0, Math.min(5, Number(t.rating) || 0));
+      const stars = "★".repeat(rating) + "☆".repeat(5 - rating);
+      out += `<div style="padding:3px 0">` +
+        `<label style="cursor:pointer"><input type="checkbox" class="selbox" ` +
+        `value="${esc(t.tool)}"></label> ` +
+        `<button class="ghost doc-open-btn" type="button" style="padding:1px 8px" ` +
+        `data-tool="${esc(t.tool)}">${esc(t.tool)}</button> ` +
+        `<span class="muted">${stars} · ${esc(t.category || "")}</span></div>`;
+    }
+    $("tool-docs").innerHTML =
+      out || '<div class="muted">no manuals loaded</div>';
+    $("tool-docs").dataset.loaded = "1";
+    // Baseline checkboxes reflect the ACTIVE runtime capabilities.
+    const caps = new Set((await api("/api/v1/mode")).mode.capabilities);
+    document.querySelectorAll(".selbox").forEach(
+      cb => { cb.checked = caps.has(cb.value); });
+    if (!getSel().size) setSel(caps);
+  } catch (_) { /* token not set yet */ }
+}
+async function openDoc(id) {
+  try {
+    const d = await api(`/api/v1/docs/tools/${encodeURIComponent(id)}`);
+    const l1 = d.level1 || {}, l2 = d.level2 || {};
+    const rating = Math.max(0, Math.min(5, Number(l1.rating) || 0));
+    const flags = (l2.key_flags || []).map(f =>
+      `<li><code>${esc(f.flag)}</code> — ${esc(f.desc)}</li>`).join("");
+    $("doc-body").innerHTML =
+      `<h2>${esc(id)} <span class="muted">${"★".repeat(rating)}</span></h2>` +
+      `<p><b>מטרה:</b> ${esc(l1.purpose || "")}</p>` +
+      `<p><b>למה זו הבחירה:</b> ${esc(l1.why_effective || "")}</p>` +
+      `<p><b>חלופות:</b> ${esc((l1.alternatives || []).join(", ") || "—")}</p>` +
+      `<h3>מדריך מעמיק (Level 2)</h3><p>${esc(l2.mechanics || "")}</p>` +
+      (flags ? `<ul>${flags}</ul>` : "") +
+      `<p><b>קלט:</b> ${esc(l2.inputs || "—")} · ` +
+      `<b>פלט:</b> ${esc(l2.outputs || "—")}</p>`;
+    $("doc-modal").style.display = "block";
+  } catch (e) { $("err").textContent = "docs failed: " + e.message; }
+}
+function closeDoc() { $("doc-modal").style.display = "none"; }
+function toggleSel(cb) {
+  const s = getSel(); cb.checked ? s.add(cb.value) : s.delete(cb.value);
+  setSel(s);
+}
+function updateSnippet() {
+  const s = [...getSel()].sort();
+  $("sel-snippet").textContent = s.length
+    ? `MODE_TOOLSET=custom\nMODE_CUSTOM_TOOLS=${s.join(",")}`
+    : "(no custom selection — using preset)";
 }
 
 async function refresh() {
@@ -266,31 +418,38 @@ async function refresh() {
 
     renderSeverity(data.severity);
     renderEvents(data.events);
+    renderMode(data.mode);
+    loadToolDocs();
+    try {
+      renderReadiness(await api("/api/v1/readiness"));
+    } catch (_) { /* readiness feed optional */ }
 
-    $("scans").innerHTML = data.scans.map(s => {
+    $("scans").innerHTML = (data.scans || []).map(s => {
       const states = Object.entries(s.task_states || {});
       const done = states
         .filter(([k]) => ["succeeded", "failed", "dead", "aborted"].includes(k))
-        .reduce((a, [, v]) => a + v, 0);
-      const total = states.reduce((a, [, v]) => a + v, 0);
-      const pct = total ? Math.round(100 * done / total) : 0;
+        .reduce((a, [, v]) => a + (Number(v) || 0), 0);
+      const total = states.reduce((a, [, v]) => a + (Number(v) || 0), 0);
+      const pct = total ? Math.max(0, Math.min(100, Math.round(100 * done / total))) : 0;
       const chips = states
-        .map(([k, v]) => `<span class="st-${k}">${k}:${v}</span>`).join(" ") || "—";
-      return `<tr><td title="${s.scan_id}">${s.scan_id.slice(0, 8)}…</td>` +
-             `<td>${s.workflow}</td><td class="st-${s.status}">${s.status}</td>` +
+        .map(([k, v]) => `<span class="st-${safeClass(k)}">${esc(k)}:${esc(v)}</span>`)
+        .join(" ") || "—";
+      const scanId = String(s.scan_id || "");
+      return `<tr><td title="${esc(scanId)}">${esc(scanId.slice(0, 8))}…</td>` +
+             `<td>${esc(s.workflow)}</td><td class="st-${safeClass(s.status)}">${esc(s.status)}</td>` +
              `<td><div class="bar-track"><div class="bar-fill ${pct < 100 ? 'warn' : ''}" ` +
              `style="width:${pct}%"></div></div> ${pct}%</td>` +
-             `<td>${chips}</td><td>${s.requested_by}</td></tr>`;
+             `<td>${chips}</td><td>${esc(s.requested_by)}</td></tr>`;
     }).join("") || `<tr><td colspan="6" style="color:var(--dim)">no scans yet</td></tr>`;
 
     let triageRows = `<tr><td colspan="4" style="color:var(--dim)">none waiting</td></tr>`;
     try {
       const f = await api("/api/v1/findings?state=unvalidated&severity=critical,high&is_new=true&limit=10");
       triageRows = (f.findings || []).map(x =>
-        `<tr><td class="st-${x.severity || 'info'}">${x.severity || '?'}</td>` +
-        `<td>${x.type}</td><td style="max-width:420px;overflow:hidden;text-overflow:ellipsis">${x.value}</td>` +
-        `<td><button class="okbtn" onclick="triage('${x.id}','validated')">✔</button> ` +
-        `<button class="badbtn" onclick="triage('${x.id}','refuted')">✘</button></td></tr>`
+        `<tr><td class="st-${safeClass(x.severity || 'info')}">${esc(x.severity || '?')}</td>` +
+        `<td>${esc(x.type)}</td><td style="max-width:420px;overflow:hidden;text-overflow:ellipsis">${esc(x.value)}</td>` +
+        `<td><button class="okbtn triage-btn" type="button" data-finding-id="${esc(x.id)}" data-decision="validated">✔</button> ` +
+        `<button class="badbtn triage-btn" type="button" data-finding-id="${esc(x.id)}" data-decision="refuted">✘</button></td></tr>`
       ).join("") || triageRows;
     } catch (_) { /* findings feed optional */ }
     $("triage").innerHTML = triageRows;
@@ -303,6 +462,29 @@ async function refresh() {
     $("err").textContent = "refresh failed: " + e.message;
   }
 }
+
+// Event delegation (CSP-safe: zero inline event handlers)
+$("interval").addEventListener("change", armTimer);
+$("pauseBtn").addEventListener("click", togglePause);
+$("connectBtn").addEventListener("click", saveTok);
+$("launchBtn").addEventListener("click", launchScan);
+$("closeDocBtn").addEventListener("click", closeDoc);
+$("doc-modal").addEventListener("click", (ev) => { if (ev.target === $("doc-modal")) closeDoc(); });
+document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") closeDoc(); });
+$("tool-docs").addEventListener("change", (ev) => {
+  if (ev.target && ev.target.classList.contains("selbox")) toggleSel(ev.target);
+});
+$("tool-docs").addEventListener("click", (ev) => {
+  const btn = ev.target && ev.target.closest(".doc-open-btn");
+  if (btn && btn.dataset.tool) openDoc(btn.dataset.tool);
+});
+$("triage").addEventListener("click", (ev) => {
+  const btn = ev.target && ev.target.closest(".triage-btn");
+  if (btn && btn.dataset.findingId && btn.dataset.decision) {
+    triage(btn.dataset.findingId, btn.dataset.decision);
+  }
+});
+
 health();
 armTimer();
 refresh();

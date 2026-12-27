@@ -13,9 +13,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
+import shutil
 import signal
 import tempfile
+from collections import OrderedDict
+from dataclasses import replace
 
 from common import db as database
 from common.config import load_settings
@@ -28,8 +32,77 @@ from common.scope import (
     OutOfScopeError,
     ScopeEntry,
     assert_in_scope,
+    evaluate,
     load_entries,
+    verify_dns_in_scope,
 )
+
+# Finding types whose value/target is a network host or URL that feeds
+# downstream tools — filtered against program scope before DB persistence.
+_SCOPED_FINDING_TYPES = frozenset({
+    "subdomain", "resolved_host", "live_host", "url", "archive_url",
+    "discovered_url", "url_param", "js_url", "api_surface", "http_403",
+    "wordpress", "login_page", "open_port", "service", "screenshot",
+    "vulnerability", "cors_misconfig",
+})
+
+_COMPOSITE_VALUE_TYPES = frozenset({"vulnerability", "cors_misconfig"})
+_MAX_PROGRAM_BUCKETS = 256
+
+
+def _filter_findings_in_scope(
+    findings: list[dict], entries: list[ScopeEntry]
+) -> tuple[list[dict], int]:
+    """Drop out-of-scope network artifacts before storage/downstream routing."""
+    kept: list[dict] = []
+    dropped = 0
+    for finding in findings:
+        if not isinstance(finding, dict):
+            dropped += 1
+            continue
+        ftype = str(finding.get("type") or "").strip().lower()
+        if ftype not in _SCOPED_FINDING_TYPES:
+            kept.append(finding)
+            continue
+        if ftype in _COMPOSITE_VALUE_TYPES:
+            candidate = str(
+                finding.get("url")
+                or finding.get("matched_at")
+                or finding.get("host")
+                or ""
+            ).strip()
+            # Composite findings without an explicit concrete target (e.g. "(multi)")
+            # were already scope-gated on their input URLs.
+            if not candidate or candidate == "(multi)":
+                kept.append(finding)
+                continue
+        else:
+            candidate = str(
+                finding.get("url")
+                or finding.get("matched_at")
+                or finding.get("subdomain")
+                or finding.get("host")
+                or finding.get("value")
+                or ""
+            ).strip()
+        if not candidate:
+            dropped += 1
+            continue
+        # Strip host:port suffix for open_port/service/screenshot values if needed.
+        if ftype in ("open_port", "service", "screenshot") and "://" not in candidate and ":" in candidate:
+            host_part, _, port_part = candidate.rpartition(":")
+            if port_part.isdigit() and host_part:
+                candidate = host_part
+        try:
+            decision = evaluate(candidate, entries)
+        except (InvalidTarget, OutOfScopeError):
+            dropped += 1
+            continue
+        if decision.allowed:
+            kept.append(finding)
+        else:
+            dropped += 1
+    return kept, dropped
 
 from .executor import Executor
 from .tools.base import ToolContext, ToolExecutionError, ToolNotPermitted
@@ -40,18 +113,41 @@ log = logging.getLogger("worker")
 
 class Worker:
     def __init__(self) -> None:
-        self.settings = load_settings()
-        self.capabilities = [
-            c.strip() for c in os.environ.get("WORKER_CAPABILITIES", "").split(",") if c.strip()
-        ]
+        from common.modes import resolve_runtime_profile
+
+        raw_settings = load_settings(require_api_token=False)
+        # Runtime-mode selection happens BEFORE anything else runs: the
+        # resolved profile folds visibility/resource multipliers into the
+        # effective concurrency + rate limits used everywhere below.
+        self.profile = resolve_runtime_profile(raw_settings)
+        self.settings = replace(
+            raw_settings,
+            worker_concurrency=self.profile.concurrency,
+            worker_rate_rps=self.profile.rate_rps,
+        )
+        for w in self.profile.warnings:
+            log.warning("runtime mode", extra={"notice": w})
+        self.capabilities = sorted(self.profile.capabilities)
         if not self.capabilities:
-            raise RuntimeError("WORKER_CAPABILITIES is empty - refusing to start (fail closed)")
+            raise RuntimeError("tool capabilities resolve to empty - refusing to start (fail closed)")
         unknown = [c for c in self.capabilities if c not in known_tools()]
         if unknown:
             raise RuntimeError(f"capabilities reference unregistered tools: {unknown}")
+        # Tool readiness state machine: GREEN / ORANGE / RED per capability,
+        # computed once at startup and shipped with every heartbeat so the
+        # dashboard can show exactly what is missing and how to fix it.
+        from common.readiness import evaluate_all
+        self.readiness = evaluate_all(self.capabilities)
+        for state, label in (("red", "RED"), ("orange", "ORANGE")):
+            bad = [t["tool"] for t in self.readiness["tools"]
+                   if t["status"] == state]
+            if bad:
+                log.warning("tool readiness", extra={
+                    "level_label": label, "tools": bad})
         self.worker_id = self.settings.consumer_name
         self.consumer = new_consumer_name(self.worker_id)
         self.rate_bucket = TokenBucket(rate=self.settings.worker_rate_rps)
+        self._program_buckets: OrderedDict[str, TokenBucket] = OrderedDict()
         self.queue = TaskQueue(
             self.settings.redis_url, self.settings.stream_key, self.settings.consumer_group
         )
@@ -69,7 +165,7 @@ class Worker:
         })
         self.pool = await database.wait_for_db(self.settings.pg_dsn)
         await self.queue.connect()
-        await database.run_migrations(self.pool)   # no-op when master already applied
+        # Migrations are Master-owned only; workers run under least-privilege DB role.
 
         hb = asyncio.create_task(self._heartbeat_loop())
         reclaimer = asyncio.create_task(self._reclaim_loop())
@@ -93,7 +189,8 @@ class Worker:
                 # Insert/update OWN row only; GC of stale workers is
                 # master-owned (single-writer principle).
                 await database.heartbeat(self.pool, self.worker_id,
-                                         self.capabilities)
+                                         self.capabilities,
+                                         readiness=self.readiness)
             except Exception as exc:  # noqa: BLE001
                 log.warning("heartbeat failed", extra={"error": str(exc)})
             await asyncio.sleep(15)
@@ -120,8 +217,13 @@ class Worker:
         failures = 0
         while not self._stopping.is_set():
             try:
+                # Pull a small batch per round-trip: with N concurrent slots
+                # this removes most XREADGROUP round-trips under load while
+                # per-message processing/acking stays exactly as before.
+                batch = max(1, min(4, int(self.settings.worker_concurrency)))
                 messages = await self.queue.consume(
-                    self.consumer, count=1, block_ms=self.settings.block_secs * 1000
+                    self.consumer, count=batch,
+                    block_ms=self.settings.block_secs * 1000
                 )
             except Exception as exc:  # noqa: BLE001
                 failures += 1
@@ -179,6 +281,13 @@ class Worker:
                 raise OutOfScopeError("task carries no validatable target")
             for candidate in targets_to_check:
                 assert_in_scope(str(candidate), entries)
+                # Pre-execution DNS resolution check blocks DNS rebinding to
+                # RFC1918/loopback/metadata/denied IPs (builtin.noop makes no
+                # network egress).
+                if msg.tool != "builtin.noop":
+                    await asyncio.to_thread(
+                        verify_dns_in_scope, str(candidate), entries
+                    )
         except (OutOfScopeError, InvalidTarget) as exc:
             log.error("OUT OF SCOPE - task refused", extra={
                 "task_id": msg.task_id, "target": msg.target, "reason": str(exc),
@@ -214,32 +323,46 @@ class Worker:
 
         # ---- Execute inside the sandbox (rate-limited) ----
         workdir = tempfile.mkdtemp(prefix=f"task-{msg.task_id[:8]}-")
-        ctx = await self._build_context(tool, msg, workdir)
         try:
+            try:
+                ctx = await self._build_context(tool, msg, workdir)
+                if tool.batch_mode:
+                    argv_list = tool.build_argv_batch(ctx)
+                else:
+                    argv = tool.build_argv(ctx)
+            except ToolExecutionError as exc:
+                # Non-retryable configuration/parameter error -> dead-letter now;
+                # downstream steps of a doomed branch must be aborted as well.
+                await self._finalize(msg, TaskResult(
+                    task_id=msg.task_id, ok=False, summary="invalid tool parameters",
+                    error=str(exc), exit_code=None,
+                ), state="dead")
+                await database.abort_dependents(self.pool, msg.scan_id, msg.step_name)
+                await self.queue.ack(entry_id)
+                return
+            stdin_bytes = None if tool.batch_mode or tool.needs_input_file \
+                else tool.stdin_data(ctx)
+            prog_bucket = self._program_bucket(msg.program_id, ctx.rate_limit_rps)
+            token_count = max(1, len(argv_list)) if tool.batch_mode else 1
+            for _ in range(token_count):
+                await prog_bucket.acquire()    # stricter per-program ceiling first
+                await self.rate_bucket.acquire()  # global worker RPS ceiling
             if tool.batch_mode:
-                argv_list = tool.build_argv_batch(ctx)
+                result = await asyncio.to_thread(self.executor.run_batch, argv_list, ctx)
             else:
-                argv = tool.build_argv(ctx)
-        except ToolExecutionError as exc:
-            # Non-retryable configuration/parameter error -> dead-letter now;
-            # downstream steps of a doomed branch must be aborted as well.
-            await self._finalize(msg, TaskResult(
-                task_id=msg.task_id, ok=False, summary="invalid tool parameters",
-                error=str(exc), exit_code=None,
-            ), state="dead")
-            await database.abort_dependents(self.pool, msg.scan_id, msg.step_name)
-            await self.queue.ack(entry_id)
-            return
-        stdin_bytes = None if tool.batch_mode or tool.needs_input_file \
-            else tool.stdin_data(ctx)
-        await self.rate_bucket.acquire()   # politeness: program RPS ceiling
-        if tool.batch_mode:
-            result = self.executor.run_batch(argv_list, ctx)
-        else:
-            result = self.executor.run(argv, ctx, stdin_bytes=stdin_bytes)
+                result = await asyncio.to_thread(
+                    self.executor.run, argv, ctx, stdin_bytes=stdin_bytes
+                )
+            parsed_findings = tool.parse(result, ctx) if result.ok else []
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
 
         if result.ok:
-            findings = tool.parse(result, ctx)
+            findings, dropped_oos = _filter_findings_in_scope(parsed_findings, entries)
+            if dropped_oos:
+                log.warning("dropped out-of-scope tool findings", extra={
+                    "task_id": msg.task_id, "tool": msg.tool, "dropped": dropped_oos,
+                })
             recorded, new_count = await database.record_findings(
                 self.pool, program_id=msg.program_id, scan_id=msg.scan_id,
                 task_id=msg.task_id, target=msg.target, findings=findings,
@@ -344,14 +467,52 @@ class Worker:
             with open(input_file, "w", encoding="utf-8") as fh:
                 fh.write("\n".join(values))
         s = self.settings
+        depth = getattr(getattr(self, "profile", None), "scan_depth", "standard")
         return ToolContext(
             task_id=msg.task_id, scan_id=msg.scan_id, program_id=msg.program_id,
             step_name=msg.step_name, target=msg.target, params=dict(msg.params),
             attempt=msg.attempt, timeout_secs=s.task_timeout_secs,
             max_output_bytes=s.max_output_bytes, workdir=workdir,
-            rate_limit_rps=float(getattr(tool, "rate_limit_rps", 10.0)),
+            rate_limit_rps=self._effective_rate(tool, msg),
             inputs=inputs, input_file=input_file,
+            scan_depth=depth,
         )
+
+    def _effective_rate(self, tool, msg) -> float:
+        """MIN(wrapper ceiling, worker ceiling, program ceiling) - strictest wins."""
+        wrapper_rate = float(getattr(tool, "rate_limit_rps", 10.0))
+        if not math.isfinite(wrapper_rate) or wrapper_rate <= 0:
+            wrapper_rate = 10.0
+        worker_rate = float(getattr(self.settings, "worker_rate_rps", wrapper_rate))
+        if not math.isfinite(worker_rate) or worker_rate <= 0:
+            worker_rate = wrapper_rate
+        effective = min(wrapper_rate, worker_rate)
+        program_rate = getattr(msg, "rate_limit_rps", None)
+        if program_rate is not None:
+            try:
+                pr = float(program_rate)
+            except (TypeError, ValueError):
+                pr = 0.0
+            if math.isfinite(pr) and pr > 0:
+                effective = min(effective, pr)
+        return max(0.1, effective)
+
+    def _program_bucket(self, program_id: str, rate_rps: float) -> TokenBucket:
+        """Return bounded-LRU per-program TokenBucket without resetting burst on rate change."""
+        rate = max(0.1, float(rate_rps) if math.isfinite(float(rate_rps)) else 1.0)
+        bucket = self._program_buckets.get(program_id)
+        if bucket is None:
+            bucket = TokenBucket(rate=rate)
+            self._program_buckets[program_id] = bucket
+            while len(self._program_buckets) > _MAX_PROGRAM_BUCKETS:
+                self._program_buckets.popitem(last=False)
+        else:
+            self._program_buckets.move_to_end(program_id)
+            if abs(bucket.rate - rate) > 1e-6:
+                bucket.rate = rate
+                bucket.capacity = max(1.0, rate)
+                bucket._tokens = min(bucket._tokens, bucket.capacity)
+        return bucket
 
 async def main() -> None:  # pragma: no cover
     await Worker().start()

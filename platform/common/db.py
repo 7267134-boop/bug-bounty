@@ -116,9 +116,10 @@ async def insert_task(pool: asyncpg.Pool, *, scan_id: str, step_name: str, tool:
 _READY_TASKS_SQL = """
 SELECT t.id::text AS task_id, t.idempotency_key, t.scan_id::text AS scan_id,
        s.program_id::text AS program_id, t.step_name, t.tool, t.payload,
-       t.max_attempts
+       t.max_attempts, p.max_rate_rps
   FROM tasks t
   JOIN scans s ON s.id = t.scan_id
+  JOIN programs p ON p.id = s.program_id
  WHERE t.dispatched = FALSE AND t.state = 'queued'
    AND NOT EXISTS (
        SELECT 1
@@ -417,8 +418,10 @@ async def report_material(pool: asyncpg.Pool, scan_id: str) -> dict | None:
     import json as _json
 
     scan = await pool.fetchrow(
-        "SELECT id::text AS scan_id, workflow, status, created_at,"
-        " requested_by FROM scans s WHERE s.id = $1::uuid",
+        "SELECT s.id::text AS scan_id, s.workflow, s.status, s.created_at,"
+        " s.updated_at, s.requested_by, p.name AS program_name"
+        " FROM scans s JOIN programs p ON p.id = s.program_id"
+        " WHERE s.id = $1::uuid",
         scan_id,
     )
     if scan is None:
@@ -469,15 +472,18 @@ async def task_states(pool: asyncpg.Pool, scan_id: str) -> Sequence[asyncpg.Reco
     )
 
 
-async def heartbeat(pool: asyncpg.Pool, worker_id: str, capabilities: list[str]) -> None:
+async def heartbeat(pool: asyncpg.Pool, worker_id: str, capabilities: list[str],
+                    readiness: dict | None = None) -> None:
     await pool.execute(
         """
-        INSERT INTO worker_heartbeats(worker_id, capabilities, last_seen)
-        VALUES($1, $2, now())
+        INSERT INTO worker_heartbeats(worker_id, capabilities, last_seen,
+                                      readiness)
+        VALUES($1, $2, now(), $3::jsonb)
         ON CONFLICT (worker_id)
-        DO UPDATE SET capabilities = EXCLUDED.capabilities, last_seen = now()
+        DO UPDATE SET capabilities = EXCLUDED.capabilities,
+                      readiness = EXCLUDED.readiness, last_seen = now()
         """,
-        worker_id, capabilities,
+        worker_id, capabilities, _json(readiness or {}),
     )
 
 
@@ -510,6 +516,24 @@ async def recent_events(pool: asyncpg.Pool, limit: int = 12) -> list[dict]:
         "SELECT ts, actor, action, subject, decision FROM audit_log"
         " ORDER BY ts DESC LIMIT $1",
         max(1, min(int(limit), 50)),
+    )
+    return [dict(r) for r in rows]
+
+
+async def scan_events(pool: asyncpg.Pool, scan_id: str,
+                      limit: int = 200) -> list[dict]:
+    """Chronological audit trail for ONE scan — incident-report backing.
+
+    Matches events whose ``subject`` is the scan id (submit/finalize/
+    validation-blocks) plus task-level events recorded with the task id
+    are intentionally excluded here; use the global audit tail for those.
+    """
+    rows = await pool.fetch(
+        "SELECT ts, actor, action, subject, decision, details"
+        "  FROM audit_log WHERE subject = $1"
+        " ORDER BY ts ASC LIMIT $2",
+        scan_id,
+        max(1, min(int(limit), 500)),
     )
     return [dict(r) for r in rows]
 

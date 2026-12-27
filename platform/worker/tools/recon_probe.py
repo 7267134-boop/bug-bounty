@@ -13,6 +13,7 @@ only against ports naabu actually found open.
 from __future__ import annotations
 
 import os
+import re
 
 import json  # noqa: F401  (used by parsers below via _json_lines consumers)
 
@@ -20,6 +21,8 @@ from .base import (ExecResult, ToolContext, ToolExecutionError,  # noqa: F401
                    ToolWrapper)
 from .registry import register
 from .recon_enum import _dedupe, _json_lines  # noqa: F401
+from .signals import classify_status, classify_title, classify_url, \
+    classify_webserver, dedupe_signals
 
 # Curated high-reliability public resolvers shipped with the worker image.
 RESOLVERS_PATH = "/app/worker/assets/resolvers.txt"
@@ -43,11 +46,18 @@ class MassdnsTool(ToolWrapper):
     needs_input_file = True
     rate_limit_rps = 50.0
 
+    _HOST_RE = re.compile(
+        r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+        r"(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
+    )
+    _ANSWER_TYPES = frozenset({"A", "AAAA", "CNAME"})
+
     def build_argv(self, ctx: ToolContext) -> list[str]:
         self.validate_params(ctx.params)
         return [
             "massdns", "-r", RESOLVERS_PATH,
-            "-o", "S",              # simple output: one resolved name per line
+            "--filter", "NOERROR",
+            "-o", "Sm",             # simple matching-question output only (blocks CNAME-chain bleed)
             "--silent", "--flush",
             ctx.input_file or "",
         ]
@@ -56,8 +66,15 @@ class MassdnsTool(ToolWrapper):
         findings: list[dict] = []
         seen: set[str] = set()
         for line in result.stdout.splitlines():
-            host = line.strip().lower().rstrip(".")
-            if not host or "." not in host or host.startswith(("#", ";")):
+            stripped = line.strip()
+            if not stripped or stripped.startswith(("#", ";")):
+                continue
+            # massdns -o S/Sm emits '<fqdn>. <RRTYPE> <RDATA>'.
+            tokens = stripped.split()
+            if len(tokens) < 3 or tokens[1].upper() not in self._ANSWER_TYPES:
+                continue
+            host = tokens[0].lower().rstrip(".")
+            if len(host) > 253 or not self._HOST_RE.match(host):
                 continue
             if host in seen:
                 continue
@@ -247,6 +264,16 @@ class HttpxTool(ToolWrapper):
                 findings.append({"type": "login_page", "value": url})
             if "/api/" in path_only:
                 findings.append({"type": "api_surface", "value": url})
+            # ── First-pass weak-point signals (worker/tools/signals.py) ──
+            # Gate types above stay inline; the catalog adds everything else
+            # (exposed paths, misconfig titles, version disclosure, 401/5xx).
+            findings.extend(dedupe_signals([
+                *classify_url(url),
+                *classify_title(title, url),
+                *classify_status(
+                    status if isinstance(status, int) else None, url),
+                *classify_webserver(rec.get("webserver"), url),
+            ]))
         return findings
 
 

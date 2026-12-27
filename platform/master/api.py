@@ -9,6 +9,7 @@ Endpoints:
   GET  /api/v1/dashboard    aggregated snapshot for the control UI
   GET  /api/v1/workflows    list available workflow names
   GET  /api/v1/workers      live worker fleet from heartbeats
+  GET  /api/v1/mode         active runtime-mode selection (auth)
   GET  /metrics             prometheus-style counters (auth)
   GET  /healthz /readyz     liveness / readiness
 
@@ -23,6 +24,8 @@ import asyncio
 import hmac
 import logging
 import pathlib
+import re
+import secrets
 import time
 from contextlib import asynccontextmanager
 
@@ -57,16 +60,48 @@ def get_settings() -> Settings:
     return STATE["settings"]
 
 
+_WORKFLOW_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{2,48}$")
+
+
 async def require_token(x_api_token: str = Header(default="")) -> None:
-    settings: Settings = get_settings()
-    if not x_api_token or not hmac.compare_digest(x_api_token, settings.api_token):
+    settings: Settings | None = get_settings()
+    if settings is None:
+        raise HTTPException(status_code=503, detail="server not initialized")
+    if not x_api_token:
         raise HTTPException(status_code=401, detail="invalid or missing X-API-Token")
+    is_human = bool(settings.api_token) and hmac.compare_digest(
+        x_api_token, settings.api_token
+    )
+    is_mcp = bool(settings.mcp_api_token) and hmac.compare_digest(
+        x_api_token, settings.mcp_api_token
+    )
+    if not (is_human or is_mcp):
+        raise HTTPException(status_code=401, detail="invalid or missing X-API-Token")
+
+
+async def require_human_token(x_api_token: str = Header(default="")) -> None:
+    """Enforce Pillar B: only the human operator token may triage findings."""
+    settings: Settings | None = get_settings()
+    if settings is None:
+        raise HTTPException(status_code=503, detail="server not initialized")
+    if not x_api_token:
+        raise HTTPException(status_code=401, detail="invalid or missing X-API-Token")
+    if settings.api_token and hmac.compare_digest(x_api_token, settings.api_token):
+        return
+    if settings.mcp_api_token and hmac.compare_digest(
+        x_api_token, settings.mcp_api_token
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="human-only endpoint: MCP agent tokens cannot triage findings (Pillar B)",
+        )
+    raise HTTPException(status_code=401, detail="invalid or missing X-API-Token")
 
 
 # --------------------------------------------------------------------- #
 class ScanRequest(BaseModel):
     program: str = Field(min_length=2, max_length=64)
-    workflow: str = Field(min_length=2, max_length=64)
+    workflow: str = Field(min_length=3, max_length=49)
     targets: list[str] = Field(min_length=1, max_length=100)
     requested_by: str = Field(min_length=2, max_length=128)
 
@@ -76,6 +111,15 @@ class ScanRequest(BaseModel):
         if any(ch in v for ch in "\r\n\x00") or not v.strip():
             raise ValueError("illegal characters")
         return v.strip()
+
+    @field_validator("workflow")
+    @classmethod
+    def _valid_workflow_name(cls, v: str) -> str:
+        if not _WORKFLOW_NAME_RE.match(v):
+            raise ValueError(
+                "workflow must match ^[a-z][a-z0-9_-]{2,48}$ (no path separators or dots)"
+            )
+        return v
 
 
 from typing import Literal  # noqa: E402
@@ -101,6 +145,26 @@ def create_app() -> FastAPI:
     async def lifespan(_app: FastAPI):
         settings = load_settings()
         setup_logging("master", settings.log_level)
+        from common.modes import resolve_runtime_profile
+
+        profile = resolve_runtime_profile(settings)
+        STATE["profile"] = profile
+        for w in profile.warnings:
+            log.warning("runtime mode", extra={"notice": w})
+        log.info("runtime mode resolved", extra=profile.as_dict())
+        # Two-tiered bilingual tool documentation (Hebrew/RTL) - loaded once,
+        # kept out of the request path and out of the core engine entirely.
+        try:
+            import json as _docs_json
+
+            STATE["tool_docs"] = _docs_json.loads(
+                pathlib.Path(settings.tool_docs_path).read_text(
+                    encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001 - docs must never block boot
+            log.warning("tool docs unavailable",
+                        extra={"error": str(exc),
+                               "path": settings.tool_docs_path})
+            STATE["tool_docs"] = {}
         STATE["settings"] = settings
         STATE["pool"] = await database.wait_for_db(settings.pg_dsn)
         await database.run_migrations(STATE["pool"])
@@ -153,6 +217,55 @@ def create_app() -> FastAPI:
             r["created_at"] = str(r.get("created_at"))
         return {"scans": rows}
 
+    def _current_profile():
+        """Resolved runtime profile (lazily for test harnesses that bypass
+        lifespan)."""
+        profile = STATE.get("profile")
+        if profile is None:
+            from common.modes import resolve_runtime_profile
+
+            profile = resolve_runtime_profile(get_settings())
+            STATE["profile"] = profile
+        return profile
+
+    @app.get("/api/v1/mode", dependencies=[Depends(require_token)])
+    async def get_mode() -> dict:
+        """The active runtime-mode selection (toolset/visibility/resource/
+        analysis) incl. effective capabilities and operator warnings."""
+        return {"mode": _current_profile().as_dict()}
+
+    def _tool_docs() -> dict:
+        """Cached bilingual docs catalog (empty dict when unavailable)."""
+        return STATE.get("tool_docs") or {}
+
+    @app.get("/api/v1/docs/tools", dependencies=[Depends(require_token)])
+    async def docs_tools_list() -> dict:
+        """Level-1 overview for EVERY integrated tool (Hebrew/RTL)."""
+        docs = _tool_docs()
+        items = []
+        for tid, doc in sorted((docs.get("tools") or {}).items()):
+            l1 = doc.get("level1") or {}
+            items.append({
+                "tool": tid,
+                "category": l1.get("category"),
+                "rating": l1.get("rating"),
+                "purpose": l1.get("purpose"),
+                "alternatives": l1.get("alternatives") or [],
+                "has_deep_manual": bool(doc.get("level2")),
+            })
+        return {"lang": docs.get("lang", "he"),
+                "dir": docs.get("dir", "rtl"), "tools": items}
+
+    @app.get("/api/v1/docs/tools/{tool_id}",
+             dependencies=[Depends(require_token)])
+    async def docs_tool_detail(tool_id: str) -> dict:
+        """Level-2 deep-dive manual: mechanics, flags, I/O contract."""
+        doc = (_tool_docs().get("tools") or {}).get(tool_id)
+        if not doc:
+            raise HTTPException(status_code=404,
+                                detail=f"no manual for tool {tool_id!r}")
+        return {"tool": tool_id, **doc}
+
     @app.get("/api/v1/dashboard", dependencies=[Depends(require_token)])
     async def dashboard() -> dict:
         """Aggregated snapshot powering the control UI (single round-trip).
@@ -173,6 +286,7 @@ def create_app() -> FastAPI:
                 {**row, "ts": str(row.get("ts"))}
                 for row in await database.recent_events(pool, 12)
             ],
+            "mode": _current_profile().as_dict(),
         }
 
     @app.get("/api/v1/workers", dependencies=[Depends(require_token)])
@@ -184,6 +298,42 @@ def create_app() -> FastAPI:
             caps = w.get("capabilities")
             w["capabilities"] = list(caps) if isinstance(caps, (list, tuple)) else []
         return {"workers": workers}
+
+    @app.get("/api/v1/readiness", dependencies=[Depends(require_token)])
+    async def readiness_route() -> dict:
+        """GREEN/ORANGE/RED per tool per worker (from heartbeat payloads).
+
+        Every entry carries the exact missing binary/credential and the
+        actionable fix step, so an operator can resolve ORANGE/RED without
+        leaving the dashboard.
+        """
+        pool = STATE["pool"]
+        rows = await pool.fetch(
+            "SELECT worker_id, readiness, last_seen"
+            "  FROM worker_heartbeats ORDER BY last_seen DESC"
+        )
+        workers: list[dict] = []
+        summary = {"green": 0, "orange": 0, "red": 0}
+        for row in rows:
+            payload = row["readiness"]
+            if not isinstance(payload, dict):
+                try:
+                    import json as _json
+
+                    payload = _json.loads(payload or "{}")
+                except ValueError:
+                    payload = {}
+            tools = payload.get("tools") or []
+            for t in tools:
+                if t.get("status") in summary:
+                    summary[t["status"]] += 1
+            workers.append({
+                "worker_id": row["worker_id"],
+                "last_seen": str(row.get("last_seen")),
+                "summary": payload.get("summary") or {},
+                "tools": tools,
+            })
+        return {"workers": workers, "summary": summary}
 
 
     @app.get("/api/v1/findings", dependencies=[Depends(require_token)])
@@ -203,7 +353,7 @@ def create_app() -> FastAPI:
         return {"findings": rows}
 
     @app.patch("/api/v1/findings/{finding_id}/triage",
-               dependencies=[Depends(require_token)])
+               dependencies=[Depends(require_human_token)])
     async def triage_finding_route(finding_id: str,
                                    body: TriageRequest) -> dict:
         """Human-in-the-loop gate (Pillar B): validate or refute a finding.
@@ -234,8 +384,23 @@ def create_app() -> FastAPI:
     async def index() -> "HTMLResponse":
         from fastapi.responses import HTMLResponse
 
-        html = (_static_dir / "index.html").read_text(encoding="utf-8")
-        return HTMLResponse(content=html)
+        nonce = secrets.token_urlsafe(16)
+        html = (_static_dir / "index.html").read_text(encoding="utf-8").replace(
+            "__CSP_NONCE__", nonce
+        )
+        headers = {
+            "Content-Security-Policy": (
+                f"default-src 'none'; script-src 'nonce-{nonce}'; "
+                "style-src 'self' 'unsafe-inline'; connect-src 'self'; "
+                "img-src 'self' data:; base-uri 'self'; "
+                "frame-ancestors 'none'; form-action 'self'"
+            ),
+            "X-Content-Type-Options": "nosniff",
+            "X-Frame-Options": "DENY",
+            "Referrer-Policy": "no-referrer",
+            "Cache-Control": "no-store",
+        }
+        return HTMLResponse(content=html, headers=headers)
 
     @app.get("/metrics", dependencies=[Depends(require_token)])
     async def metrics() -> dict:
@@ -269,7 +434,10 @@ def create_app() -> FastAPI:
             )
             raise HTTPException(status_code=403, detail=f"unknown program {req.program!r}")
 
-        wf_path = pathlib.Path(settings.workflows_dir) / f"{req.workflow}.yaml"
+        workflows_root = pathlib.Path(settings.workflows_dir).resolve()
+        wf_path = (workflows_root / f"{req.workflow}.yaml").resolve()
+        if wf_path.parent != workflows_root:
+            raise HTTPException(status_code=400, detail="invalid workflow path")
         try:
             workflow = load_workflow(wf_path)
         except WorkflowError as exc:
@@ -314,8 +482,46 @@ def create_app() -> FastAPI:
              for d in decisions],
         )
 
-        tasks = plan_tasks(scan_id, str(program["id"]), workflow, allowed_targets)
+        prof = _current_profile()
+        tasks = plan_tasks(scan_id, str(program["id"]), workflow,
+                           allowed_targets,
+                           scan_depth=prof.scan_depth,
+                           blocked_tools=prof.blocked_validation_tools,
+                           sqlmap_level=prof.sqlmap_level,
+                           sqlmap_risk=prof.sqlmap_risk,
+                           # Selection matrix: reshape the pipeline around
+                           # exactly the tools the operator enabled.
+                           allowed_tools=prof.capabilities)
+        # Auditability: record exactly which validation steps the runtime
+        # mode halted (scan_only / stop-before), so the decision is always
+        # traceable and never silent.
+        validation_blocked = sorted({
+            s["tool"] for s in workflow.get("steps", [])
+            if s.get("tool") in prof.blocked_validation_tools
+        })
+        selection_dropped = sorted({
+            s.get("tool") for s in workflow.get("steps", [])
+            if s.get("tool") not in prof.capabilities
+        } - {None})
+        if validation_blocked:
+            await database.audit_event(
+                pool, actor="master", action="validation.blocked_by_mode",
+                subject=scan_id, decision="info",
+                details={"mode": prof.validation_mode,
+                         "stop_before": prof.stop_before_validation,
+                         "blocked_tools": validation_blocked},
+            )
+        if selection_dropped:
+            await database.audit_event(
+                pool, actor="master", action="tools.excluded_by_selection",
+                subject=scan_id, decision="info",
+                details={"select_mode": prof.select_mode,
+                         "select_category": prof.select_category,
+                         "excluded_tools": selection_dropped},
+            )
         enqueued = 0
+        dispatched_ids: list[str] = []
+        root_messages: list[dict] = []
         for t in tasks:
             task_id = await database.insert_task(
                 pool, scan_id=scan_id, step_name=t["step_name"], tool=t["tool"],
@@ -330,13 +536,19 @@ def create_app() -> FastAPI:
             if t.get("depends_on"):
                 # Dispatcher promotes this once all dependencies succeed.
                 continue
-            await queue.enqueue(_task_message(task_id, t, program, scan_id))
-            await database.mark_dispatched(pool, [task_id])
-            enqueued += 1
+            root_messages.append(_task_message(task_id, t, program, scan_id))
+            dispatched_ids.append(task_id)
+        # One pipelined round-trip for the whole fan-out, then a single
+        # dispatch-mark UPDATE (per-task calls cost N extra round-trips).
+        if root_messages:
+            await queue.enqueue_many(root_messages)
+            await database.mark_dispatched(pool, dispatched_ids)
+            enqueued = len(root_messages)
         await database.update_scan_status(pool, scan_id, "running")
         log.info("scan accepted", extra={"scan_id": scan_id, "tasks": enqueued})
         return {"scan_id": scan_id, "tasks_enqueued": enqueued,
-                "targets_allowed": len(allowed_targets), "decisions": decisions}
+                "targets_allowed": len(allowed_targets), "decisions": decisions,
+                "validation_blocked": validation_blocked}
 
     @app.get("/api/v1/scans/{scan_id}", dependencies=[Depends(require_token)])
     async def scan_status(scan_id: str) -> dict:
@@ -356,27 +568,47 @@ def create_app() -> FastAPI:
     @app.get("/api/v1/scans/{scan_id}/report",
              dependencies=[Depends(require_token)])
     async def scan_report_route(scan_id: str, format: str = "json") -> object:
-        """Stage 6: validated+new findings as a JSON report or Markdown.
+        """Stage 6: validated+new findings as JSON, Markdown or HTML.
 
         The validated/new filter is applied IN THE DATABASE QUERY
         (Pillar B) — the renderer cannot accidentally leak unvalidated
-        findings even if it wanted to.
+        findings even if it wanted to. Every rendering includes the scan's
+        audit timeline (incident narrative) and standard limitations.
         """
-        from fastapi.responses import PlainTextResponse
+        from fastapi.responses import HTMLResponse, PlainTextResponse
 
-        from .reporting import build_report, to_markdown
+        from .reporting import build_report, to_html, to_markdown
 
         fmt = str(format).strip().lower()
-        if fmt not in ("json", "md"):
+        if fmt not in ("json", "md", "html"):
             raise HTTPException(status_code=400,
-                                detail="format must be 'json' or 'md'")
+                                detail="format must be 'json', 'md' or "
+                                       "'html'")
         material = await database.report_material(STATE["pool"], scan_id)
         if material is None:
             raise HTTPException(status_code=404, detail="scan not found")
-        report = build_report(material)
+        events = await database.scan_events(STATE["pool"], scan_id)
+        events = [{**e, "ts": str(e.get("ts") or "")} for e in events]
+        report = build_report(material,
+                              mode=(_current_profile().as_dict()
+                                    if STATE.get("settings") else None),
+                              events=events)
         if fmt == "md":
             return PlainTextResponse(to_markdown(report),
                                      media_type="text/markdown; charset=utf-8")
+        if fmt == "html":
+            return HTMLResponse(
+                to_html(report),
+                headers={
+                    "Content-Security-Policy": (
+                        "default-src 'none'; style-src 'unsafe-inline'; "
+                        "img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'"
+                    ),
+                    "X-Content-Type-Options": "nosniff",
+                    "X-Frame-Options": "DENY",
+                    "Referrer-Policy": "no-referrer",
+                },
+            )
         return report
 
     return app
@@ -385,7 +617,7 @@ def create_app() -> FastAPI:
 def _task_message(task_id: str, planned: dict, program: dict, scan_id: str) -> dict:
     """Build the Redis stream payload from a planned-task dict."""
     target = planned["target"]
-    return {
+    message: dict = {
         "task_id": task_id,
         "idempotency_key": planned["idempotency_key"],
         "scan_id": scan_id,
@@ -395,9 +627,22 @@ def _task_message(task_id: str, planned: dict, program: dict, scan_id: str) -> d
         "target": "" if "," in target else target,
         "params": planned["params"],
         "attempt": 1,
-        "max_attempts": planned["max_attempts"],
+        "max_attempts": int(planned["max_attempts"]),
         "issued_at_epoch": time.time(),
     }
+    # Per-program politeness ceiling travels with every message so the
+    # worker can take MIN(wrapper ceiling, program ceiling) as the effective
+    # launch rate - the stricter policy always wins.
+    import math as _math
+    program_rate = program.get("max_rate_rps")
+    if program_rate is not None:
+        try:
+            rate_val = float(program_rate)
+        except (TypeError, ValueError):
+            rate_val = 0.0
+        if _math.isfinite(rate_val) and rate_val > 0:
+            message["rate_limit_rps"] = rate_val
+    return message
 
 
 async def _dispatch_ready_tasks(pool, queue) -> int:
@@ -408,6 +653,7 @@ async def _dispatch_ready_tasks(pool, queue) -> int:
     if not ready:
         return 0
     dispatched_ids: list[str] = []
+    messages: list[dict] = []
     for row in ready:
         payload = row["payload"]
         if not isinstance(payload, dict):
@@ -416,7 +662,7 @@ async def _dispatch_ready_tasks(pool, queue) -> int:
             except ValueError:
                 payload = {}
         target = str(payload.pop("target", ""))
-        await queue.enqueue({
+        msg: dict = {
             "task_id": row["task_id"],
             "idempotency_key": row["idempotency_key"],
             "scan_id": row["scan_id"],
@@ -428,8 +674,20 @@ async def _dispatch_ready_tasks(pool, queue) -> int:
             "attempt": 1,
             "max_attempts": int(row["max_attempts"]),
             "issued_at_epoch": time.time(),
-        })
+        }
+        import math as _math
+        program_rate = row.get("max_rate_rps")
+        if program_rate is not None:
+            try:
+                rate_val = float(program_rate)
+            except (TypeError, ValueError):
+                rate_val = 0.0
+            if _math.isfinite(rate_val) and rate_val > 0:
+                msg["rate_limit_rps"] = rate_val
+        messages.append(msg)
         dispatched_ids.append(row["task_id"])
+    if messages:
+        await queue.enqueue_many(messages)
     await database.mark_dispatched(pool, dispatched_ids)
     log.info("dependency-ready tasks dispatched", extra={"count": len(dispatched_ids)})
     return len(dispatched_ids)

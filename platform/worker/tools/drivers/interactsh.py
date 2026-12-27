@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import binascii
 import json
 import secrets
 import ssl
@@ -43,7 +44,8 @@ NONCE_LENGTH = 20                     # per-payload unique component
 AES_KEY_LEN = 16
 HMAC_KEY_LEN = 32
 
-_UNVERIFIED_SSL = ssl._create_unverified_context()  # noqa: S323 - target certs
+_VERIFIED_SSL = ssl.create_default_context()
+_UNVERIFIED_SSL = ssl._create_unverified_context()  # noqa: S323 - target probes only
 
 
 class InteractshError(RuntimeError):
@@ -56,29 +58,34 @@ def random_id(length: int) -> str:
     return "".join(secrets.choice(alphabet) for _ in range(length))
 
 
+def random_cid(length: int = CORRELATION_ID_LENGTH) -> str:
+    """Interactsh correlation-id ([0-9a-v], 20 chars, xid/base32 alphabet)."""
+    alphabet = "0123456789abcdefghijklmnopqrstuv"
+    return "".join(secrets.choice(alphabet) for _ in range(length))
+
+
 # --------------------------------------------------------------------- #
 # Crypto                                                                 #
 # --------------------------------------------------------------------- #
 def generate_keys():
-    """Return (rsa_private_key, public_key_der_pkix)."""
+    """Return (rsa_private_key, public_key_pem_pkix)."""
     from cryptography.hazmat.primitives.serialization import (
         Encoding, PublicFormat,
     )
     from cryptography.hazmat.primitives.asymmetric import rsa
 
     priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    pub_der = priv.public_key().public_bytes(
-        encoding=Encoding.DER, format=PublicFormat.SubjectPublicKeyInfo)
-    return priv, pub_der
+    pub_pem = priv.public_key().public_bytes(
+        encoding=Encoding.PEM, format=PublicFormat.SubjectPublicKeyInfo)
+    return priv, pub_pem
 
 
-def build_registration_payload(pub_der: bytes, aes_key: bytes,
-                               hmac_key: bytes) -> str:
-    """MAGIC || aes || hmac || pubDER, base64 (interactsh register spec)."""
-    if len(aes_key) != AES_KEY_LEN or len(hmac_key) != HMAC_KEY_LEN:
-        raise InteractshError("bad key material lengths")
-    payload = MAGIC + aes_key + hmac_key + pub_der
-    return base64.b64encode(payload).decode("ascii")
+def build_registration_payload(pub_pem: bytes, aes_key: bytes | None = None,
+                               hmac_key: bytes | None = None) -> str:
+    """Base64-encoded PKIX PEM public key (interactsh-server /register spec)."""
+    if not pub_pem or b"BEGIN PUBLIC KEY" not in pub_pem:
+        raise InteractshError("public key must be PKIX PEM bytes")
+    return base64.b64encode(pub_pem).decode("ascii")
 
 
 def decrypt_poll_response(priv, aes_key_b64: str, data_b64: str) -> bytes:
@@ -93,7 +100,10 @@ def decrypt_poll_response(priv, aes_key_b64: str, data_b64: str) -> bytes:
     from cryptography.hazmat.primitives.asymmetric import padding
     from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-    wrapped = base64.b64decode(aes_key_b64)
+    try:
+        wrapped = base64.b64decode(aes_key_b64, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise InteractshError(f"invalid aes_key base64: {exc}") from exc
     try:
         aes_key = priv.decrypt(wrapped, padding.OAEP(
             mgf=padding.MGF1(algorithm=hashes.SHA256()),
@@ -102,7 +112,10 @@ def decrypt_poll_response(priv, aes_key_b64: str, data_b64: str) -> bytes:
         raise InteractshError(f"aes key unwrap failed: {exc}") from exc
     if len(aes_key) not in (16, 24, 32):
         raise InteractshError(f"unexpected aes key size {len(aes_key)}")
-    blob = base64.b64decode(data_b64)
+    try:
+        blob = base64.b64decode(data_b64, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise InteractshError(f"invalid poll data base64: {exc}") from exc
     if len(blob) <= 16:
         raise InteractshError("ciphertext too short")
     iv, ct = blob[:16], blob[16:]
@@ -139,21 +152,40 @@ def _post_json(url: str, body: dict, timeout: float) -> tuple[int, dict]:
     req = urllib.request.Request(
         url, data=json.dumps(body).encode(), method="POST",
         headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout, context=_UNVERIFIED_SSL) as r:
+    with urllib.request.urlopen(req, timeout=timeout, context=_VERIFIED_SSL) as r:
         return r.status, json.loads(r.read().decode() or "{}")
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _assert_http_url(url: str) -> None:
+    scheme = urllib.parse.urlsplit(url).scheme.lower()
+    if scheme not in ("http", "https"):
+        raise InteractshError(f"disallowed URL scheme: {scheme!r}")
+
+
 def _get(url: str, headers: dict | None = None,
-         timeout: float = 10.0) -> tuple[int, str]:
+         timeout: float = 10.0, verify_tls: bool = True,
+         max_bytes: int = 512_000, follow_redirects: bool = False) -> tuple[int, str]:
+    _assert_http_url(url)
     req = urllib.request.Request(url, headers=headers or {}, method="GET")
-    with urllib.request.urlopen(req, timeout=timeout, context=_UNVERIFIED_SSL) as r:
-        return r.status, r.read(512_000).decode(errors="replace")
+    ctx = _VERIFIED_SSL if verify_tls else _UNVERIFIED_SSL
+    handlers: list = [urllib.request.HTTPSHandler(context=ctx)]
+    if not follow_redirects:
+        handlers.append(_NoRedirect())
+    opener = urllib.request.build_opener(*handlers)
+    with opener.open(req, timeout=timeout) as r:
+        return r.status, r.read(max_bytes).decode(errors="replace")
 
 
 def _fetch_no_raise(url: str, timeout: float) -> int | None:
-    """Fire one GET at a candidate URL; status code or None on any failure."""
+    """Fire one GET at a candidate URL (no redirects, http/https only)."""
     try:
-        status, _ = _get(url, timeout=timeout)
+        status, _ = _get(url, timeout=timeout, verify_tls=False,
+                         max_bytes=512_000, follow_redirects=False)
         return status
     except Exception:                       # noqa: BLE001 - probes must not crash
         return None
@@ -247,14 +279,13 @@ def run(input_file: str, *, server: str, duration_secs: int, max_urls: int,
 
     # 1-2. register a fresh collaborator session --------------------------
     try:
-        priv, pub_der = generate_keys()
-        aes_key = secrets.token_bytes(AES_KEY_LEN)
-        hmac_key = secrets.token_bytes(HMAC_KEY_LEN)
+        priv, pub_pem = generate_keys()
         secret_key = random_id(32)
-        cid = random_id(CORRELATION_ID_LENGTH)
+        cid = random_cid(CORRELATION_ID_LENGTH)
         status, body = _post_json(f"{base}/register", {
-            "public-key": build_registration_payload(pub_der, aes_key, hmac_key),
+            "public-key": build_registration_payload(pub_pem),
             "secret-key": secret_key,
+            "correlation-id": cid,
         }, timeout=15)
         if status != 200 or str(body.get("message")) != "registration successful":
             raise InteractshError(f"register rejected: {status} {body}")
@@ -263,45 +294,70 @@ def run(input_file: str, *, server: str, duration_secs: int, max_urls: int,
     except Exception as exc:                # noqa: BLE001
         raise InteractshError(f"register failed: {exc}") from exc
 
-    # 3. inject callbacks and fire the probes -----------------------------
-    plan = build_probe_plan(candidates, cid, host, max_urls)
-    if not plan:
-        print("no injectable parameter urls", file=sys.stderr)
-        return EXIT_NO_INPUT
-    token_to_url = {token: original for original, token, _ in plan}
-    tokens = set(token_to_url)
-    for _, _, injected in plan:
-        _fetch_no_raise(injected, timeout=request_timeout)
+    try:
+        # 3. inject callbacks and fire the probes -------------------------
+        plan = build_probe_plan(candidates, cid, host, max_urls)
+        if not plan:
+            print("no injectable parameter urls", file=sys.stderr)
+            return EXIT_NO_INPUT
+        token_to_url = {token: original for original, token, _ in plan}
+        tokens = set(token_to_url)
+        for _, _, injected in plan:
+            _fetch_no_raise(injected, timeout=request_timeout)
 
-    # 4-5. poll until the interaction budget is spent ----------------------
-    deadline = _clock() + duration_secs
-    reported: set[str] = set()
-    while _clock() < deadline:
+        # 4-5. poll until the interaction budget is spent ------------------
+        deadline = _clock() + duration_secs
+        reported: set[str] = set()
+        while _clock() < deadline:
+            try:
+                status, payload = _get(
+                    f"{base}/poll?id={cid}&secret={urllib.parse.quote(secret_key, safe='')}",
+                    timeout=15,
+                    verify_tls=True,
+                    max_bytes=10 * 1024 * 1024,
+                )
+                if status == 200:
+                    doc = json.loads(payload)
+                    raw_data = doc.get("data")
+                    aes_key_b64 = str(doc.get("aes_key", ""))
+                    interactions: list[dict] = []
+                    items = raw_data if isinstance(raw_data, list) else (
+                        [raw_data] if isinstance(raw_data, str) and raw_data else []
+                    )
+                    for item in items:
+                        if not item:
+                            continue
+                        try:
+                            content = decrypt_poll_response(priv, aes_key_b64, str(item))
+                            parsed_item = json.loads(content.decode("utf-8"))
+                        except InteractshError as exc:
+                            print(f"poll item decrypt error: {exc}", file=sys.stderr)
+                            continue
+                        if isinstance(parsed_item, list):
+                            interactions.extend(parsed_item)
+                        elif isinstance(parsed_item, dict):
+                            interactions.append(parsed_item)
+                    rows = match_interactions(interactions, tokens, token_to_url)
+                    fresh = [r for r in rows if r["token"] not in reported]
+                    for row in fresh:
+                        print(json.dumps(row, separators=(",", ":")))
+                        reported.add(row["token"])
+                    if fresh:
+                        sys.stdout.flush()
+            except Exception:                   # noqa: BLE001 - transient poll issues
+                pass
+            remaining = deadline - _clock()
+            if remaining > 0:
+                _sleep(min(poll_interval, remaining))
+        return EXIT_OK
+    finally:
         try:
-            status, payload = _get(f"{base}/poll?id={cid}",
-                                   headers={"Authorization": secret_key},
-                                   timeout=15)
-            if status == 200:
-                doc = json.loads(payload)
-                content = decrypt_poll_response(priv, str(doc.get("aes_key", "")),
-                                                str(doc.get("data", "")))
-                rows = match_interactions(json.loads(content.decode()),
-                                          tokens, token_to_url)
-                fresh = [r for r in rows if r["token"] not in reported]
-                for row in fresh:
-                    print(json.dumps(row, separators=(",", ":")))
-                    reported.add(row["token"])
-                if fresh:
-                    sys.stdout.flush()
-        except InteractshError as exc:
-            print(f"poll error: {exc}", file=sys.stderr)
-            return EXIT_OK                  # findings already printed survive
-        except Exception:                   # noqa: BLE001 - transient poll issues
+            _post_json(f"{base}/deregister", {
+                "correlation-id": cid,
+                "secret-key": secret_key,
+            }, timeout=5)
+        except Exception:                       # noqa: BLE001 - best-effort cleanup
             pass
-        remaining = deadline - _clock()
-        if remaining > 0:
-            _sleep(min(poll_interval, remaining))
-    return EXIT_OK
 
 
 def main(argv: list[str] | None = None) -> int:
