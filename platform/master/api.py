@@ -29,7 +29,8 @@ import secrets
 import time
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field, field_validator
 
 from common import db as database
@@ -187,24 +188,57 @@ def create_app() -> FastAPI:
                   version="0.1.0", docs_url=None, redoc_url=None,
                   lifespan=lifespan)
 
+    _REQ_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+    @app.middleware("http")
+    async def request_id_middleware(request: Request, call_next):
+        from common.logging_setup import reset_request_id, set_request_id
+
+        incoming = (request.headers.get("x-request-id") or "").strip()
+        req_id = incoming if _REQ_ID_RE.match(incoming) else secrets.token_hex(12)
+        tok = set_request_id(req_id)
+        t0 = time.monotonic()
+        try:
+            response = await call_next(request)
+            response.headers["X-Request-ID"] = req_id
+            log.info(
+                "http request",
+                extra={
+                    "method": request.method,
+                    "path": request.url.path,
+                    "status_code": response.status_code,
+                    "duration_ms": round((time.monotonic() - t0) * 1000, 2),
+                },
+            )
+            return response
+        finally:
+            reset_request_id(tok)
+
     # ---------------- health ---------------- #
     @app.get("/healthz")
     async def healthz() -> dict:
         return {"status": "alive"}
 
     @app.get("/readyz")
-    async def readyz() -> dict:
+    async def readyz() -> JSONResponse:
         db_ok = False
         redis_ok = False
         try:
-            db_ok = bool(await STATE["pool"].fetchval("SELECT 1"))
+            if STATE.get("pool") is not None:
+                db_ok = bool(await STATE["pool"].fetchval("SELECT 1"))
         except Exception:  # noqa: BLE001
             pass
-        if STATE["queue"]:
-            redis_ok = await STATE["queue"].ping()
+        try:
+            if STATE.get("queue") is not None:
+                redis_ok = bool(await STATE["queue"].ping())
+        except Exception:  # noqa: BLE001
+            pass
         ok = db_ok and redis_ok
-        return {"status": "ok" if ok else "degraded",
-                "postgres": db_ok, "redis": redis_ok}
+        return JSONResponse(
+            status_code=200 if ok else 503,
+            content={"status": "ok" if ok else "degraded",
+                     "postgres": db_ok, "redis": redis_ok},
+        )
 
     @app.get("/api/v1/workflows", dependencies=[Depends(require_token)])
     async def list_workflows(settings: Settings = Depends(get_settings)) -> dict:
@@ -402,10 +436,10 @@ def create_app() -> FastAPI:
         }
         return HTMLResponse(content=html, headers=headers)
 
-    @app.get("/metrics", dependencies=[Depends(require_token)])
-    async def metrics() -> dict:
-        """Prometheus-style snapshot (JSON). Scrape-adapter friendly."""
-        snap = await database.metrics_snapshot(STATE["pool"])
+    def _prom_escape(val: object) -> str:
+        return str(val).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+
+    def _format_prometheus(snap: dict) -> str:
         lines = [
             "# TYPE bb_workers_alive gauge", f"bb_workers_alive {snap['workers_alive']}",
             "# TYPE bb_findings_total counter", f"bb_findings_total {snap['findings_total']}",
@@ -414,10 +448,25 @@ def create_app() -> FastAPI:
             f"bb_findings_unvalidated {snap['findings_unvalidated']}",
         ]
         for status, n in snap["scans"].items():
-            lines.append(f'bb_scans{{status="{status}"}} {n}')
+            lines.append(f'bb_scans{{status="{_prom_escape(status)}"}} {n}')
         for state, n in snap["tasks"].items():
-            lines.append(f'bb_tasks{{state="{state}"}} {n}')
-        return {"snapshot": snap, "prometheus": "\n".join(lines) + "\n"}
+            lines.append(f'bb_tasks{{state="{_prom_escape(state)}"}} {n}')
+        return "\n".join(lines) + "\n"
+
+    @app.get("/metrics", dependencies=[Depends(require_token)])
+    async def metrics() -> dict:
+        """Prometheus-style snapshot (JSON). Scrape-adapter friendly."""
+        snap = await database.metrics_snapshot(STATE["pool"])
+        return {"snapshot": snap, "prometheus": _format_prometheus(snap)}
+
+    @app.get("/metrics/prometheus", dependencies=[Depends(require_token)])
+    async def metrics_prometheus() -> PlainTextResponse:
+        """Native Prometheus text exposition format (0.0.4)."""
+        snap = await database.metrics_snapshot(STATE["pool"])
+        return PlainTextResponse(
+            content=_format_prometheus(snap),
+            media_type="text/plain; version=0.0.4; charset=utf-8",
+        )
 
     # ---------------- scan submission ---------------- #
     @app.post("/api/v1/scans", status_code=201, dependencies=[Depends(require_token)])
